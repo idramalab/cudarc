@@ -264,6 +264,31 @@ impl MatmulPref {
         }
         Ok(())
     }
+
+    /// Restrict cuBLASLt to single-stream-safe reduction algorithms.
+    ///
+    /// cuBLASLt's split-K matmul algorithms can use COMPUTE_TYPE or OUTPUT_TYPE
+    /// reduction schemes that launch work on internal secondary CUDA streams.
+    /// These secondary streams are NOT captured by `cuStreamBeginCapture`, so
+    /// replaying the graph produces CUDA_ERROR_ILLEGAL_ADDRESS.
+    ///
+    /// This method sets the REDUCTION_SCHEME_MASK preference to allow only
+    /// NONE (no reduction) and INPLACE (single-stream reduction), which are
+    /// safe for CUDA graph capture.
+    fn set_single_stream_reduction(&self) -> Result<(), CublasError> {
+        let mask: u32 =
+            sys::cublasLtReductionScheme_t::CUBLASLT_REDUCTION_SCHEME_NONE as u32
+            | sys::cublasLtReductionScheme_t::CUBLASLT_REDUCTION_SCHEME_INPLACE as u32;
+        unsafe {
+            result::set_matmul_pref_attribute(
+                self.handle,
+                sys::cublasLtMatmulPreferenceAttributes_t::CUBLASLT_MATMUL_PREF_REDUCTION_SCHEME_MASK,
+                (&mask) as *const _ as *const _,
+                mem::size_of::<u32>(),
+            )?;
+        }
+        Ok(())
+    }
 }
 
 impl Drop for MatmulPref {
@@ -377,6 +402,9 @@ pub trait Matmul<T>: MatmulShared {
 
         // Set workspace size
         matmul_pref.set_workspace_size(self.workspace().size)?;
+
+        // Restrict to single-stream-safe reduction algorithms for CUDA graph compatibility
+        matmul_pref.set_single_stream_reduction()?;
 
         // Get heuristic given Config, bias, act and workspace size
         let heuristic = result::get_matmul_algo_heuristic(
