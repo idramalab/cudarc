@@ -305,7 +305,14 @@ impl CudaContext {
     }
 
     /// Records a result for later inspection when a Result can be returned.
+    ///
+    /// When event tracking is disabled (e.g. during CUDA graph capture),
+    /// errors are suppressed to prevent Drop handlers from poisoning
+    /// subsequent operations via stored error state.
     pub fn record_err<T>(&self, result: Result<T, DriverError>) {
+        if !self.is_event_tracking() {
+            return;
+        }
         if let Err(err) = result {
             self.error_state.store(err.0 as u32, Ordering::Relaxed)
         }
