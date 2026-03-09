@@ -3,6 +3,26 @@ use crate::driver::{
     sys::{self, CUfunc_cache_enum, CUfunction_attribute_enum},
 };
 
+/// Pluggable GPU memory allocator trait.
+///
+/// During normal operation, cudarc uses `cuMemAllocAsync`/`cuMemFreeAsync`.
+/// During CUDA graph capture, a custom allocator can route allocations
+/// through a private pool to ensure address stability across captures.
+pub trait GpuAllocator: Send + Sync {
+    /// Allocate `num_bytes` of GPU memory.
+    unsafe fn alloc(
+        &self,
+        num_bytes: usize,
+        stream: sys::CUstream,
+    ) -> Result<sys::CUdeviceptr, DriverError>;
+    /// Free GPU memory at `ptr`.
+    unsafe fn free(
+        &self,
+        ptr: sys::CUdeviceptr,
+        stream: sys::CUstream,
+    ) -> Result<(), DriverError>;
+}
+
 use std::{
     ffi::CString,
     marker::PhantomData,
@@ -428,11 +448,29 @@ impl CudaEvent {
 /// See [6.6. Event Management](https://docs.nvidia.com/cuda/cuda-runtime-api/group__CUDART__EVENT.html)
 /// See [Out-of-order execution](https://en.wikipedia.org/wiki/Out-of-order_execution)
 /// See [Dependence analysis](https://en.wikipedia.org/wiki/Dependence_analysis)
-#[derive(Debug, PartialEq, Eq)]
 pub struct CudaStream {
     pub(crate) cu_stream: sys::CUstream,
     pub(crate) ctx: Arc<CudaContext>,
+    pub(crate) allocator: std::sync::RwLock<Option<Arc<dyn GpuAllocator>>>,
 }
+
+impl std::fmt::Debug for CudaStream {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CudaStream")
+            .field("cu_stream", &self.cu_stream)
+            .field("ctx", &self.ctx)
+            .field("allocator", &self.allocator.read().unwrap().is_some())
+            .finish()
+    }
+}
+
+impl PartialEq for CudaStream {
+    fn eq(&self, other: &Self) -> bool {
+        self.cu_stream == other.cu_stream && self.ctx == other.ctx
+    }
+}
+
+impl Eq for CudaStream {}
 
 unsafe impl Send for CudaStream {}
 unsafe impl Sync for CudaStream {}
@@ -456,6 +494,7 @@ impl CudaContext {
         Arc::new(CudaStream {
             cu_stream: std::ptr::null_mut(),
             ctx: self.clone(),
+            allocator: std::sync::RwLock::new(None),
         })
     }
 
@@ -465,6 +504,7 @@ impl CudaContext {
             // See https://docs.nvidia.com/cuda/cuda-runtime-api/group__CUDART__TYPES.html#group__CUDART__TYPES_1g7b7129befd6f52708309acafd1c46197
             cu_stream: 0x2 as _,
             ctx: self.clone(),
+            allocator: std::sync::RwLock::new(None),
         })
     }
 
@@ -482,6 +522,7 @@ impl CudaContext {
         Ok(Arc::new(CudaStream {
             cu_stream,
             ctx: self.clone(),
+            allocator: std::sync::RwLock::new(None),
         }))
     }
 }
@@ -495,6 +536,7 @@ impl CudaStream {
         let stream = Arc::new(CudaStream {
             cu_stream,
             ctx: self.ctx.clone(),
+            allocator: std::sync::RwLock::new(None),
         });
         stream.join(self)?;
         Ok(stream)
@@ -510,6 +552,13 @@ impl CudaStream {
     /// The context the stream belongs to.
     pub fn context(&self) -> &Arc<CudaContext> {
         &self.ctx
+    }
+
+    /// Set a custom GPU memory allocator. When set, all allocations and frees
+    /// on this stream will be routed through the custom allocator instead of
+    /// the default cuMemAllocAsync/cuMemFreeAsync path.
+    pub fn set_allocator(self: &Arc<Self>, allocator: Option<Arc<dyn GpuAllocator>>) {
+        *self.allocator.write().unwrap() = allocator;
     }
 
     /// Will only block CPU if you call [CudaContext::set_flags()] with
@@ -583,7 +632,11 @@ impl<T> Drop for CudaSlice<T> {
         if let Some(write) = self.write.as_ref() {
             ctx.record_err(self.stream.wait(write));
         }
-        if ctx.has_async_alloc {
+        if let Some(ref alloc) = *self.stream.allocator.read().unwrap() {
+            ctx.record_err(unsafe {
+                alloc.free(self.cu_device_ptr, self.stream.cu_stream)
+            });
+        } else if ctx.has_async_alloc {
             ctx.record_err(unsafe {
                 result::free_async(self.cu_device_ptr, self.stream.cu_stream)
             });
@@ -1260,10 +1313,13 @@ impl CudaStream {
         len: usize,
     ) -> Result<CudaSlice<T>, DriverError> {
         self.ctx.bind_to_thread()?;
-        let cu_device_ptr = if self.ctx.has_async_alloc {
-            result::malloc_async(self.cu_stream, len * std::mem::size_of::<T>())?
+        let num_bytes = len * std::mem::size_of::<T>();
+        let cu_device_ptr = if let Some(ref alloc) = *self.allocator.read().unwrap() {
+            alloc.alloc(num_bytes, self.cu_stream)?
+        } else if self.ctx.has_async_alloc {
+            result::malloc_async(self.cu_stream, num_bytes)?
         } else {
-            result::malloc_sync(len * std::mem::size_of::<T>())?
+            result::malloc_sync(num_bytes)?
         };
         let (read, write) = if self.ctx.is_event_tracking() {
             (
