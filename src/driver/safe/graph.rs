@@ -81,4 +81,18 @@ impl CudaGraph {
         self.stream.ctx.bind_to_thread()?;
         unsafe { result::graph::launch(self.cu_graph_exec, self.stream.cu_stream) }
     }
+
+    /// Launch the graph on a specific stream instead of the capture stream.
+    ///
+    /// This is needed for piecewise CUDA graph replay where graph fragments
+    /// must execute on the same stream as interleaved eager operations
+    /// (e.g., FlashInfer attention) to maintain correct ordering.
+    ///
+    /// # Safety
+    /// The caller must ensure `stream` is a valid CUDA stream handle
+    /// belonging to the same CUDA context as this graph.
+    pub unsafe fn launch_on_stream(&self, stream: sys::CUstream) -> Result<(), DriverError> {
+        self.stream.ctx.bind_to_thread()?;
+        result::graph::launch(self.cu_graph_exec, stream)
+    }
 }
